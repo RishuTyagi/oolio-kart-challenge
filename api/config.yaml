@@ -1,0 +1,29 @@
+server:
+  port: 8080
+  read_timeout: 10s
+  write_timeout: 10s
+
+database:
+  host: localhost
+  port: 5432
+  name: foodorder
+  user: postgres
+  max_conns: 20
+  min_conns: 2
+
+redis:
+  addr: localhost:6379
+  db: 0
+
+coupon:
+  local_files:
+    - data/couponbase1.gz
+    - data/couponbase2.gz
+    - data/couponbase3.gz
+  min_length: 8
+  max_length: 10
+  min_files: 2
+  redis_key: valid_coupons
+  workers: 4
+  max_lines_per_sec: 100000   # throttle file reads to avoid 100% CPU; 0 = unlimited
+  default_discount: 10        # percentage discount applied to all valid coupons
