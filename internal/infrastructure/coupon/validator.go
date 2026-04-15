@@ -19,8 +19,6 @@ type Validator struct {
 	rdb   *redis.Client
 }
 
-// NewValidator pulls the valid coupon set from Redis into memory.
-// The API server calls this once at startup; all subsequent validations are O(1) local.
 func NewValidator(ctx context.Context, rdb *redis.Client, cfg config.CouponConfig) (*Validator, error) {
 	v := &Validator{
 		valid: make(map[string]float64),
@@ -35,7 +33,7 @@ func NewValidator(ctx context.Context, rdb *redis.Client, cfg config.CouponConfi
 	return v, nil
 }
 
-// Reload replaces the in-memory map from the current Redis state.
+// Reload fetches all valid coupon codes from Redis and updates the in-memory map. It should be called at startup and whenever a new batch of coupons is loaded.
 func (v *Validator) Reload(ctx context.Context) error {
 	members, err := v.rdb.HGetAll(ctx, v.cfg.RedisKey).Result()
 	if err != nil {

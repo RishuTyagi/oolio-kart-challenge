@@ -26,13 +26,12 @@ func NewOrderUsecase(
 	}
 }
 
-// Create validates, prices, and persists a new order.
 func (u *OrderUsecase) Create(ctx context.Context, req domain.CreateOrderRequest) (*domain.CreateOrderResult, error) {
 	if err := u.validateRequest(req); err != nil {
 		return nil, err
 	}
 
-	// Validate coupon before touching the DB.
+	// Validate the coupon code (if provided)
 	var coupon *domain.Coupon
 	if req.CouponCode != "" {
 		var err error
@@ -45,17 +44,14 @@ func (u *OrderUsecase) Create(ctx context.Context, req domain.CreateOrderRequest
 		}
 	}
 
-	// Deduplicate items: if the same productId appears more than once, merge quantities.
+	// Merge items with the same product ID to simplify processing and ensure accurate subtotal calculation.
 	merged := mergeItems(req.Items)
 
-	// Resolve each product — this also validates that every productId exists.
 	productMap, products, err := u.resolveProducts(ctx, merged)
 	if err != nil {
 		return nil, err
 	}
 
-	// Use integer-cent arithmetic to avoid IEEE 754 accumulation errors.
-	// Prices come from NUMERIC(10,2) so they are exact to 2dp; multiplying by 100 gives exact cents.
 	subtotalCents := computeSubtotalCents(merged, productMap)
 	var discountPct float64
 	if coupon != nil {
@@ -97,8 +93,6 @@ func (u *OrderUsecase) validateRequest(req domain.CreateOrderRequest) error {
 	return nil
 }
 
-// resolveProducts fetches each unique product from the repository and returns
-// a map for price lookups and an ordered slice for the response.
 func (u *OrderUsecase) resolveProducts(
 	ctx context.Context,
 	items []domain.OrderItem,
@@ -124,8 +118,6 @@ func (u *OrderUsecase) resolveProducts(
 	return productMap, products, nil
 }
 
-// computeSubtotalCents returns the order subtotal as integer cents.
-// Prices come from NUMERIC(10,2) so math.Round(price*100) is always exact.
 func computeSubtotalCents(items []domain.OrderItem, productMap map[string]domain.Product) int64 {
 	var total int64
 	for _, item := range items {
@@ -136,8 +128,6 @@ func computeSubtotalCents(items []domain.OrderItem, productMap map[string]domain
 	return total
 }
 
-// computeDiscountCents returns the discount as integer cents.
-// pct is the percentage to deduct (e.g. 10.0 = 10%); pass 0 when no coupon applies.
 func computeDiscountCents(subtotalCents int64, pct float64) int64 {
 	if pct == 0 {
 		return 0
@@ -145,9 +135,8 @@ func computeDiscountCents(subtotalCents int64, pct float64) int64 {
 	return int64(math.Round(float64(subtotalCents) * pct / 100))
 }
 
-// mergeItems collapses duplicate productIds by summing their quantities.
 func mergeItems(items []domain.OrderItem) []domain.OrderItem {
-	seen := make(map[string]int) // productId -> index in result
+	seen := make(map[string]int)
 	result := make([]domain.OrderItem, 0, len(items))
 
 	for _, item := range items {

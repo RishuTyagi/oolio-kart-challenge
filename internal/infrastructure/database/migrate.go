@@ -10,7 +10,6 @@ import (
 	"github.com/oolio/food-order/internal/infrastructure/config"
 )
 
-// RunMigrations applies all pending up migrations from the given source directory.
 func RunMigrations(cfg config.DatabaseConfig, migrationsPath string) error {
 	// golang-migrate uses a different DSN format for pgx/v5 driver
 	dsn := fmt.Sprintf(

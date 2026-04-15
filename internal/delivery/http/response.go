@@ -24,7 +24,6 @@ func writeError(w http.ResponseWriter, status int, errType, message string) {
 	writeJSON(w, status, errorBody{Code: status, Type: errType, Message: message})
 }
 
-// handleUsecaseError maps domain-layer errors to HTTP status codes.
 func handleUsecaseError(w http.ResponseWriter, err error) {
 	var notFound domain.ErrNotFound
 	var invalidInput domain.ErrInvalidInput

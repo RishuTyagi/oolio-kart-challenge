@@ -15,8 +15,6 @@ const (
 	retryInterval = 2 * time.Second
 )
 
-// NewPool creates a pgxpool with retry logic. It blocks until the DB is reachable
-// or max retries are exhausted.
 func NewPool(ctx context.Context, cfg config.DatabaseConfig) (*pgxpool.Pool, error) {
 	poolCfg, err := pgxpool.ParseConfig(cfg.DSN())
 	if err != nil {
@@ -35,8 +33,6 @@ func NewPool(ctx context.Context, cfg config.DatabaseConfig) (*pgxpool.Pool, err
 			}
 		}
 		log.Printf("db not ready (attempt %d/%d): %v — retrying in %s\n", i+1, maxRetries, err, retryInterval)
-		// Respect context cancellation (e.g. SIGTERM during startup) instead of
-		// sleeping unconditionally and blocking shutdown for up to retryInterval.
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("context cancelled while waiting for database: %w", ctx.Err())

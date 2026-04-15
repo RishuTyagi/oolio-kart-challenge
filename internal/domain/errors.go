@@ -16,6 +16,4 @@ type ErrNotFound string
 
 func (e ErrNotFound) Error() string { return string(e) }
 
-// ErrInvalidCoupon is returned by the order usecase when the provided code
-// does not satisfy the validation rules (422 Unprocessable Entity).
 const ErrInvalidCoupon = ErrValidation("invalid coupon code")

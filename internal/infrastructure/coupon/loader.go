@@ -27,8 +27,6 @@ const (
 	redisBatchSize   = 500
 )
 
-// Loader streams the coupon source files, partitions the codes to bound
-// memory, aggregates per-partition counts, and writes valid coupons to Redis.
 type Loader struct {
 	cfg config.CouponConfig
 	rdb *redis.Client
@@ -38,9 +36,9 @@ func NewLoader(cfg config.CouponConfig, rdb *redis.Client) *Loader {
 	return &Loader{cfg: cfg, rdb: rdb}
 }
 
-// Run is the main entry point for the coupon-loader job.
-// It avoids a global in-memory counts map by partitioning coupon codes
-// into temporary files, then aggregating each partition independently.
+// Run executes the loading process: it reads coupon codes from configured local files, partitions them, and writes valid codes to Redis. The process is designed
+// to be memory-efficient and can handle large files by streaming and partitioning
+// the data. It also supports rate-limiting when reading source files.
 func (l *Loader) Run(ctx context.Context) error {
 	n := len(l.cfg.LocalFiles)
 	if n == 0 {
@@ -213,7 +211,6 @@ func (l *Loader) processPartitions(ctx context.Context, tmpDir string) error {
 		return fmt.Errorf("rename %q → %q: %w", tmpKey, l.cfg.RedisKey, err)
 	}
 
-	// Notify running API instances to reload their in-memory cache.
 	if err := l.rdb.Publish(ctx, l.cfg.RedisKey+":reload", "").Err(); err != nil {
 		log.Printf("coupon-loader: failed to publish reload signal: %v", err)
 	}
@@ -296,8 +293,6 @@ func parseSmallInt(b []byte) int {
 	return n
 }
 
-// rateLimiter is a simple token bucket that caps the reader throughput.
-// It keeps the hot path minimal and only sleeps occasionally.
 type rateLimiter struct {
 	linesPerSec int
 	batchSize   int
@@ -339,7 +334,6 @@ func (r *rateLimiter) wait(ctx context.Context) error {
 	return nil
 }
 
-// gzipReadCloser wraps gzip.Reader + underlying ReadCloser so both are closed.
 type gzipReadCloser struct {
 	gz *gzip.Reader
 	f  io.Closer

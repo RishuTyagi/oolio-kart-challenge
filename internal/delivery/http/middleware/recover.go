@@ -6,8 +6,6 @@ import (
 	"runtime/debug"
 )
 
-// Recoverer catches any panic in downstream handlers, logs the stack trace,
-// and returns a 500 to the client instead of crashing the server.
 func Recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {

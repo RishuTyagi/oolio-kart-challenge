@@ -11,7 +11,6 @@ import (
 	"github.com/oolio/food-order/internal/domain"
 )
 
-// OrderService is the narrow interface the handler requires.
 type OrderService interface {
 	Create(ctx context.Context, req domain.CreateOrderRequest) (*domain.CreateOrderResult, error)
 }
@@ -34,8 +33,6 @@ type orderItemRequest struct {
 	Quantity  int    `json:"quantity"`
 }
 
-// orderResponse is the delivery-layer DTO for POST /order.
-// It combines the persisted Order with the resolved Products required by the spec.
 type orderResponse struct {
 	ID         string             `json:"id"`
 	Items      []domain.OrderItem `json:"items"`
@@ -53,7 +50,7 @@ func (h *OrderHandler) PlaceOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB cap
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 
 	var req placeOrderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

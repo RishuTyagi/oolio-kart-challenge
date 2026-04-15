@@ -4,8 +4,6 @@ import (
 	"net/http"
 )
 
-// APIKeyAuth returns middleware that validates the api_key header against
-// the provided set of allowed keys.
 func APIKeyAuth(validKeys []string) func(http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(validKeys))
 	for _, k := range validKeys {
