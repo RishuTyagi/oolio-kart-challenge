@@ -1,32 +1,46 @@
 package coupon
 
 import (
-	"sync"
+	"path/filepath"
 	"testing"
 
 	"github.com/oolio/food-order/internal/infrastructure/config"
+	"github.com/oolio/food-order/internal/store"
+	"github.com/oolio/food-order/internal/token"
 )
 
-// newTestValidator builds a Validator with a pre-populated in-memory map.
-// It bypasses Redis so these tests have zero external dependencies.
-func newTestValidator(codes map[string]float64, minLen, maxLen int) *Validator {
-	return &Validator{
-		mu:    sync.RWMutex{},
-		valid: codes,
-		cfg: config.CouponConfig{
-			MinLength: minLen,
-			MaxLength: maxLen,
-		},
+// newTestValidator builds a Validator backed by an in-memory store built from
+// the given codes. Bypasses disk and WatchReloads — zero external dependencies.
+func newTestValidator(t *testing.T, codes []string, discount float64) *Validator {
+	t.Helper()
+	tokens := make([]uint64, 0, len(codes))
+	for _, c := range codes {
+		enc, ok := token.Encode(c)
+		if !ok {
+			t.Fatalf("newTestValidator: invalid code %q", c)
+		}
+		tokens = append(tokens, enc)
 	}
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	if err := store.Build(tokens, dbPath); err != nil {
+		t.Fatalf("newTestValidator: build store: %v", err)
+	}
+	cs, err := store.New(dbPath)
+	if err != nil {
+		t.Fatalf("newTestValidator: load store: %v", err)
+	}
+	v := &Validator{
+		cfg:       config.CouponConfig{StorePath: dbPath, DefaultDiscount: discount},
+		storePath: dbPath,
+	}
+	v.cs.Store(cs)
+	return v
 }
 
 // ─── Validate ────────────────────────────────────────────────────────────────
 
 func TestValidate_ValidCode(t *testing.T) {
-	v := newTestValidator(map[string]float64{
-		"HAPPYHRS": 10.0,
-		"FIFTYOFF": 50.0,
-	}, 8, 10)
+	v := newTestValidator(t, []string{"HAPPYHRS", "FIFTYOFF"}, 10.0)
 
 	coupon, err := v.Validate("HAPPYHRS")
 	if err != nil {
@@ -44,21 +58,20 @@ func TestValidate_ValidCode(t *testing.T) {
 }
 
 func TestValidate_UnknownCode(t *testing.T) {
-	v := newTestValidator(map[string]float64{"HAPPYHRS": 10.0}, 8, 10)
+	v := newTestValidator(t, []string{"HAPPYHRS"}, 10.0)
 
 	coupon, err := v.Validate("SUPER100")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if coupon != nil {
-		t.Fatalf("expected nil coupon for unknown code, got %+v", coupon)
+		t.Fatalf("expected nil for unknown code, got %+v", coupon)
 	}
 }
 
 func TestValidate_TooShort(t *testing.T) {
-	v := newTestValidator(map[string]float64{"SHORT": 10.0}, 8, 10)
+	v := newTestValidator(t, []string{"HAPPYHRS"}, 10.0)
 
-	// "SHORT" is 5 chars — below MinLength=8, must be rejected even if it's in the map.
 	coupon, err := v.Validate("SHORT")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -69,9 +82,8 @@ func TestValidate_TooShort(t *testing.T) {
 }
 
 func TestValidate_TooLong(t *testing.T) {
-	v := newTestValidator(map[string]float64{"TOOLONGCODE": 10.0}, 8, 10)
+	v := newTestValidator(t, []string{"HAPPYHRS"}, 10.0)
 
-	// "TOOLONGCODE" is 11 chars — above MaxLength=10, must be rejected.
 	coupon, err := v.Validate("TOOLONGCODE")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -82,10 +94,7 @@ func TestValidate_TooLong(t *testing.T) {
 }
 
 func TestValidate_ExactBoundaryLengths(t *testing.T) {
-	v := newTestValidator(map[string]float64{
-		"ABCDEFGH":   10.0, // exactly MinLength (8)
-		"ABCDEFGHIJ": 10.0, // exactly MaxLength (10)
-	}, 8, 10)
+	v := newTestValidator(t, []string{"ABCDEFGH", "ABCDEFGHIJ"}, 10.0)
 
 	for _, code := range []string{"ABCDEFGH", "ABCDEFGHIJ"} {
 		coupon, err := v.Validate(code)
@@ -99,7 +108,7 @@ func TestValidate_ExactBoundaryLengths(t *testing.T) {
 }
 
 func TestValidate_EmptyCode(t *testing.T) {
-	v := newTestValidator(map[string]float64{}, 8, 10)
+	v := newTestValidator(t, []string{}, 10.0)
 
 	coupon, err := v.Validate("")
 	if err != nil {
@@ -111,7 +120,7 @@ func TestValidate_EmptyCode(t *testing.T) {
 }
 
 func TestValidate_DiscountValuePreserved(t *testing.T) {
-	v := newTestValidator(map[string]float64{"FIFTYOFF": 50.0}, 8, 10)
+	v := newTestValidator(t, []string{"FIFTYOFF"}, 50.0)
 
 	coupon, err := v.Validate("FIFTYOFF")
 	if err != nil {
@@ -125,10 +134,23 @@ func TestValidate_DiscountValuePreserved(t *testing.T) {
 	}
 }
 
+func TestValidate_CaseInsensitive(t *testing.T) {
+	v := newTestValidator(t, []string{"HAPPYHRS"}, 10.0)
+
+	// token.Encode is case-insensitive, so lowercase must resolve to the same token.
+	coupon, err := v.Validate("happyhrs")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if coupon == nil {
+		t.Fatal("expected lowercase code to be valid (case-insensitive)")
+	}
+}
+
 // ─── Concurrent access ───────────────────────────────────────────────────────
 
 func TestValidate_ConcurrentReads(t *testing.T) {
-	v := newTestValidator(map[string]float64{"HAPPYHRS": 10.0}, 8, 10)
+	v := newTestValidator(t, []string{"HAPPYHRS"}, 10.0)
 
 	done := make(chan struct{})
 	for i := 0; i < 20; i++ {
@@ -144,10 +166,8 @@ func TestValidate_ConcurrentReads(t *testing.T) {
 	}
 }
 
-func TestValidate_ConcurrentReadWrite(t *testing.T) {
-	// Simulate hot-reload (Reload replaces v.valid under a write lock) while
-	// Validate is called from reader goroutines.
-	v := newTestValidator(map[string]float64{"HAPPYHRS": 10.0}, 8, 10)
+func TestValidate_ConcurrentReadDuringHotSwap(t *testing.T) {
+	v := newTestValidator(t, []string{"HAPPYHRS"}, 10.0)
 
 	done := make(chan struct{})
 
@@ -161,15 +181,23 @@ func TestValidate_ConcurrentReadWrite(t *testing.T) {
 		}()
 	}
 
-	// Writers (simulate Reload replacing the map)
+	// Simulate hot-swap writers (swap to a new store pointer concurrently).
 	for i := 0; i < 5; i++ {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			for j := 0; j < 20; j++ {
-				fresh := map[string]float64{"HAPPYHRS": 10.0, "FIFTYOFF": 50.0}
-				v.mu.Lock()
-				v.valid = fresh
-				v.mu.Unlock()
+			for j := 0; j < 10; j++ {
+				// Build a tiny replacement store and swap it in.
+				enc, _ := token.Encode("HAPPYHRS")
+				tokens := []uint64{enc}
+				dbPath := filepath.Join(t.TempDir(), "swap.db")
+				if err := store.Build(tokens, dbPath); err != nil {
+					return
+				}
+				newCS, err := store.New(dbPath)
+				if err != nil {
+					return
+				}
+				v.cs.Store(newCS)
 			}
 		}()
 	}

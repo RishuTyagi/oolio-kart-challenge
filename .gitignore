@@ -12,3 +12,6 @@ coverage.html
 
 # macOS metadata
 .DS_Store
+
+# data files metadata
+data/

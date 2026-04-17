@@ -4,100 +4,81 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strconv"
-	"sync"
+	"os"
+	"sync/atomic"
+	"time"
 
 	"github.com/oolio/food-order/internal/domain"
 	"github.com/oolio/food-order/internal/infrastructure/config"
-	"github.com/redis/go-redis/v9"
+	"github.com/oolio/food-order/internal/store"
 )
 
+const hotSwapInterval = 30 * time.Second
+
+// Validator validates coupon codes against an in-memory coupon store.
+// The store is loaded from disk at startup and hot-swapped atomically when
+// the backing file changes — zero downtime, no locks on the hot path.
 type Validator struct {
-	mu    sync.RWMutex
-	valid map[string]float64 // code → discount percentage
-	cfg   config.CouponConfig
-	rdb   *redis.Client
+	cs        atomic.Pointer[store.Store]
+	cfg       config.CouponConfig
+	storePath string
 }
 
-func NewValidator(ctx context.Context, rdb *redis.Client, cfg config.CouponConfig) (*Validator, error) {
-	v := &Validator{
-		valid: make(map[string]float64),
-		cfg:   cfg,
-		rdb:   rdb,
+func NewValidator(cfg config.CouponConfig) (*Validator, error) {
+	cs, err := store.New(cfg.StorePath)
+	if err != nil {
+		return nil, fmt.Errorf("load coupon store %q: %w", cfg.StorePath, err)
 	}
-
-	if err := v.Reload(ctx); err != nil {
-		return nil, err
-	}
-
+	v := &Validator{cfg: cfg, storePath: cfg.StorePath}
+	v.cs.Store(cs)
+	log.Printf("coupon validator: loaded %d valid codes from %s", cs.Len(), cfg.StorePath)
 	return v, nil
 }
 
-// Reload fetches all valid coupon codes from Redis and updates the in-memory map. It should be called at startup and whenever a new batch of coupons is loaded.
-func (v *Validator) Reload(ctx context.Context) error {
-	members, err := v.rdb.HGetAll(ctx, v.cfg.RedisKey).Result()
-	if err != nil {
-		return fmt.Errorf("redis hgetall %q: %w", v.cfg.RedisKey, err)
+// Validate returns the coupon if code is valid, (nil, nil) if not.
+// Hot path: atomic pointer load + bloom test + binary search — no locks, no allocations.
+func (v *Validator) Validate(code string) (*domain.Coupon, error) {
+	cs := v.cs.Load()
+	if cs == nil || !cs.Contains(code) {
+		return nil, nil
 	}
-
-	if len(members) == 0 {
-		// HGetAll returns an empty map (not an error) when the key does not exist.
-		// This means the coupon-loader job has not run yet.
-		return fmt.Errorf("WARNING: coupon validator: Redis key %q is empty — all coupon codes will be rejected; ensure coupon-loader has run", v.cfg.RedisKey)
-	}
-
-	fresh := make(map[string]float64, len(members))
-	for code, discountStr := range members {
-		d, err := strconv.ParseFloat(discountStr, 64)
-		if err != nil {
-			log.Printf("WARNING: coupon validator: invalid discount %q for code %q, skipping", discountStr, code)
-			continue
-		}
-		fresh[code] = d
-	}
-
-	v.mu.Lock()
-	v.valid = fresh
-	v.mu.Unlock()
-
-	log.Printf("coupon validator: loaded %d valid codes from Redis", len(fresh))
-	return nil
+	return &domain.Coupon{Code: code, DiscountPct: v.cfg.DefaultDiscount}, nil
 }
 
-// WatchReloads subscribes to the Redis reload channel published by coupon-loader
-// and calls Reload whenever a new batch lands. Run in a goroutine at server startup.
+// WatchReloads polls the store file's mtime every 30 s.
+// When changed, loads the new store and swaps it atomically.
+// In-flight requests finish against the old store; GC reclaims it after.
+// Call in a goroutine: go validator.WatchReloads(ctx)
 func (v *Validator) WatchReloads(ctx context.Context) {
-	sub := v.rdb.Subscribe(ctx, v.cfg.RedisKey+":reload")
-	defer sub.Close()
+	var lastMod time.Time
+	if fi, err := os.Stat(v.storePath); err == nil {
+		lastMod = fi.ModTime()
+	}
 
-	ch := sub.Channel()
+	ticker := time.NewTicker(hotSwapInterval)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-ch:
-			if !ok {
-				return
+		case <-ticker.C:
+			fi, err := os.Stat(v.storePath)
+			if err != nil {
+				log.Printf("coupon validator: stat %s: %v", v.storePath, err)
+				continue
 			}
-			if err := v.Reload(ctx); err != nil {
-				log.Printf("coupon validator: hot-reload failed: %v", err)
+			if !fi.ModTime().After(lastMod) {
+				continue
 			}
+			newCS, err := store.New(v.storePath)
+			if err != nil {
+				log.Printf("coupon validator: hot-swap failed: %v (keeping old store)", err)
+				continue
+			}
+			v.cs.Store(newCS)
+			lastMod = fi.ModTime()
+			log.Printf("coupon validator: hot-swap done, %d valid codes now live", newCS.Len())
 		}
 	}
-}
-
-// Validate returns the coupon with its discount rate if the code is valid,
-// (nil, nil) if not. Returns a non-nil error only for infrastructure failures.
-func (v *Validator) Validate(code string) (*domain.Coupon, error) {
-	l := len(code)
-	if l < v.cfg.MinLength || l > v.cfg.MaxLength {
-		return nil, nil
-	}
-	v.mu.RLock()
-	discount, ok := v.valid[code]
-	v.mu.RUnlock()
-	if !ok {
-		return nil, nil
-	}
-	return &domain.Coupon{Code: code, DiscountPct: discount}, nil
 }

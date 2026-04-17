@@ -15,7 +15,6 @@ import (
 	"github.com/oolio/food-order/internal/infrastructure/config"
 	"github.com/oolio/food-order/internal/infrastructure/coupon"
 	"github.com/oolio/food-order/internal/infrastructure/database"
-	infraredis "github.com/oolio/food-order/internal/infrastructure/redis"
 
 	"github.com/oolio/food-order/internal/repository/postgres"
 	"github.com/oolio/food-order/internal/usecase"
@@ -42,14 +41,7 @@ func main() {
 	defer pool.Close()
 	log.Println("postgres: connected")
 
-	rdb, err := infraredis.NewClient(cfg.Redis)
-	if err != nil {
-		log.Fatalf("connect redis: %v", err)
-	}
-	defer rdb.Close()
-	log.Println("redis: connected")
-
-	couponValidator, err := coupon.NewValidator(ctx, rdb, cfg.Coupon)
+	couponValidator, err := coupon.NewValidator(cfg.Coupon)
 	if err != nil {
 		log.Fatalf("init coupon validator: %v", err)
 	}

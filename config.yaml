@@ -20,10 +20,9 @@ coupon:
     - data/couponbase1.gz
     - data/couponbase2.gz
     - data/couponbase3.gz
+  store_path: data/coupons.db
   min_length: 8
   max_length: 10
   min_files: 2
-  redis_key: valid_coupons
   workers: 4
-  max_lines_per_sec: 100000   # throttle file reads to avoid 100% CPU; 0 = unlimited
   default_discount: 10        # percentage discount applied to all valid coupons

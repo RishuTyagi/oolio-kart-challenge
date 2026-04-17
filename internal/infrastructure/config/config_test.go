@@ -75,8 +75,8 @@ func TestSetDefaults_AppliesAllDefaults(t *testing.T) {
 	if cfg.Coupon.MinFiles != 2 {
 		t.Errorf("Coupon.MinFiles = %d, want 2", cfg.Coupon.MinFiles)
 	}
-	if cfg.Coupon.RedisKey != "valid_coupons" {
-		t.Errorf("Coupon.RedisKey = %q, want valid_coupons", cfg.Coupon.RedisKey)
+	if cfg.Coupon.StorePath != "data/coupons.db" {
+		t.Errorf("Coupon.StorePath = %q, want data/coupons.db", cfg.Coupon.StorePath)
 	}
 	if cfg.Coupon.DefaultDiscount != 10 {
 		t.Errorf("Coupon.DefaultDiscount = %v, want 10", cfg.Coupon.DefaultDiscount)
@@ -95,7 +95,7 @@ func TestSetDefaults_DoesNotOverrideExisting(t *testing.T) {
 			MinLength:       6,
 			MaxLength:       12,
 			MinFiles:        3,
-			RedisKey:        "custom_key",
+			StorePath:        "custom_key",
 			DefaultDiscount: 20,
 		},
 	}
@@ -110,8 +110,8 @@ func TestSetDefaults_DoesNotOverrideExisting(t *testing.T) {
 	if cfg.Coupon.MinLength != 6 {
 		t.Errorf("MinLength = %d, want 6 (should not be overridden)", cfg.Coupon.MinLength)
 	}
-	if cfg.Coupon.RedisKey != "custom_key" {
-		t.Errorf("RedisKey = %q, want custom_key (should not be overridden)", cfg.Coupon.RedisKey)
+	if cfg.Coupon.StorePath != "custom_key" {
+		t.Errorf("StorePath = %q, want custom_key (should not be overridden)", cfg.Coupon.StorePath)
 	}
 }
 
@@ -232,7 +232,7 @@ coupon:
   min_length: 8
   max_length: 10
   min_files: 2
-  redis_key: valid_coupons
+  store_path: data/coupons.db
   default_discount: 10
 `
 	path := writeYAML(t, t.TempDir(), yaml)
@@ -276,8 +276,8 @@ func TestLoad_DefaultsAppliedWhenFieldsMissing(t *testing.T) {
 	if cfg.Coupon.MinLength != 8 {
 		t.Errorf("Coupon.MinLength = %d, want default 8", cfg.Coupon.MinLength)
 	}
-	if cfg.Coupon.RedisKey != "valid_coupons" {
-		t.Errorf("Coupon.RedisKey = %q, want default valid_coupons", cfg.Coupon.RedisKey)
+	if cfg.Coupon.StorePath != "data/coupons.db" {
+		t.Errorf("Coupon.StorePath = %q, want default data/coupons.db", cfg.Coupon.StorePath)
 	}
 }
 

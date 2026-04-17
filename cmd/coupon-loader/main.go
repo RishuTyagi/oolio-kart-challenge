@@ -10,7 +10,6 @@ import (
 
 	"github.com/oolio/food-order/internal/infrastructure/config"
 	"github.com/oolio/food-order/internal/infrastructure/coupon"
-	infraredis "github.com/oolio/food-order/internal/infrastructure/redis"
 )
 
 func main() {
@@ -25,15 +24,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	rdb, err := infraredis.NewClient(cfg.Redis)
-	if err != nil {
-		log.Fatalf("connect redis: %v", err)
-	}
-	defer rdb.Close()
-
-	loader := coupon.NewLoader(cfg.Coupon, rdb)
+	loader := coupon.NewLoader(cfg.Coupon)
 	if err := loader.Run(ctx); err != nil {
-		log.Fatalf("coupon-loader failed: %v", err)
+		log.Fatalf("coupon-loader: %v", err)
 	}
 
 	log.Println("coupon-loader: done")

@@ -2,349 +2,314 @@ package coupon
 
 import (
 	"bufio"
-	"bytes"
-	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
-	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
+	"sort"
 	"sync"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/oolio/food-order/internal/infrastructure/config"
-	"github.com/redis/go-redis/v9"
+	"github.com/oolio/food-order/internal/store"
+	"github.com/oolio/food-order/internal/token"
 )
+
 
 const (
-	partitionCount   = 128
-	partitionBufSize = 1 << 20
-	redisBatchSize   = 500
+	numPartitions = 256
+	writeBufSz    = 32 << 10 // 32 KB per partition writer
 )
 
+// Loader runs the offline 3-phase coupon intersection batch job.
+// No external dependencies — reads gz files, writes coupons.db.
 type Loader struct {
 	cfg config.CouponConfig
-	rdb *redis.Client
 }
 
-func NewLoader(cfg config.CouponConfig, rdb *redis.Client) *Loader {
-	return &Loader{cfg: cfg, rdb: rdb}
+func NewLoader(cfg config.CouponConfig) *Loader {
+	return &Loader{cfg: cfg}
 }
 
-// Run executes the loading process: it reads coupon codes from configured local files, partitions them, and writes valid codes to Redis. The process is designed
-// to be memory-efficient and can handle large files by streaming and partitioning
-// the data. It also supports rate-limiting when reading source files.
+// Run executes the 3-phase pipeline:
+//
+//	Phase 1 — fan-out: stream each gz file concurrently, encode tokens to
+//	           uint64, write to per-(fileIdx, partition) binary files.
+//	Phase 2 — intersect: per partition, sort + deduplicate each file's set,
+//	           then N-way merge to find tokens in ≥ MinFiles files.
+//	Phase 3 — build: global sort + dedup, bloom filter, write coupons.db.
 func (l *Loader) Run(ctx context.Context) error {
 	n := len(l.cfg.LocalFiles)
 	if n == 0 {
 		return fmt.Errorf("no coupon source files configured")
 	}
-	if n > 64 {
-		return fmt.Errorf("too many source files: at most 64 supported")
-	}
 
-	log.Printf("coupon-loader: reading %d local file(s)", n)
-
-	tmpDir, err := os.MkdirTemp("", "coupon-partitions-*")
+	tmpDir, err := os.MkdirTemp("", "coupon-batch-*")
 	if err != nil {
 		return fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	if err := l.partitionFiles(ctx, tmpDir); err != nil {
-		return err
+	log.Printf("coupon-loader: phase 1 — partitioning %d file(s) → %d buckets each", n, numPartitions)
+	t1 := time.Now()
+	if err := l.fanOut(ctx, tmpDir); err != nil {
+		return fmt.Errorf("phase 1: %w", err)
 	}
+	log.Printf("coupon-loader: phase 1 done (%s)", time.Since(t1).Round(time.Second))
 
-	return l.processPartitions(ctx, tmpDir)
-}
-
-func (l *Loader) partitionFiles(ctx context.Context, tmpDir string) error {
-	writers := make([]*bufio.Writer, partitionCount)
-	files := make([]*os.File, partitionCount)
-
-	for i := 0; i < partitionCount; i++ {
-		path := filepath.Join(tmpDir, fmt.Sprintf("part_%03d.dat", i))
-		f, err := os.Create(path)
-		if err != nil {
-			return fmt.Errorf("create partition %d: %w", i, err)
-		}
-		files[i] = f
-		writers[i] = bufio.NewWriterSize(f, partitionBufSize)
+	log.Printf("coupon-loader: phase 2 — intersecting (minFiles=%d)", l.cfg.MinFiles)
+	t2 := time.Now()
+	allValid, err := l.intersect(ctx, tmpDir, n)
+	if err != nil {
+		return fmt.Errorf("phase 2: %w", err)
 	}
+	log.Printf("coupon-loader: phase 2 done (%s) — %d valid candidates", time.Since(t2).Round(time.Second), len(allValid))
 
-	defer func() {
-		for i := 0; i < partitionCount; i++ {
-			writers[i].Flush()
-			files[i].Close()
-		}
-	}()
-
-	for idx := range l.cfg.LocalFiles {
-		if err := l.streamAndPartitionFile(ctx, idx, writers); err != nil {
-			return err
-		}
+	log.Printf("coupon-loader: phase 3 — building store → %s", l.cfg.StorePath)
+	t3 := time.Now()
+	if err := store.Build(allValid, l.cfg.StorePath); err != nil {
+		return fmt.Errorf("phase 3: %w", err)
 	}
+	log.Printf("coupon-loader: phase 3 done (%s)", time.Since(t3).Round(time.Second))
 
 	return nil
 }
 
-func (l *Loader) streamAndPartitionFile(ctx context.Context, idx int, writers []*bufio.Writer) error {
-	rc, err := l.openLocal(idx)
-	if err != nil {
-		return err
+// ─── Phase 1: fan-out ─────────────────────────────────────────────────────────
+
+// fanOut processes all source files concurrently. Each file fi writes encoded
+// tokens to tmpDir/part_<fi>_<partition>.bin as raw uint64 little-endian.
+func (l *Loader) fanOut(ctx context.Context, tmpDir string) error {
+	var (
+		errOnce sync.Once
+		fanErr  error
+		wg      sync.WaitGroup
+	)
+	for fi, path := range l.cfg.LocalFiles {
+		wg.Add(1)
+		go func(fi int, path string) {
+			defer wg.Done()
+			if err := l.fanOutFile(ctx, fi, path, tmpDir); err != nil {
+				errOnce.Do(func() { fanErr = fmt.Errorf("file %d (%s): %w", fi, path, err) })
+			}
+		}(fi, path)
 	}
-	defer rc.Close()
+	wg.Wait()
+	return fanErr
+}
 
-	rl := newRateLimiter(l.cfg.MaxLinesPerSec)
-	reader := bufio.NewReaderSize(rc, partitionBufSize)
-
-	// Pre-compute "fileIdx\t" once so the hot loop has zero allocations.
-	idxPrefix := strconv.AppendInt(nil, int64(idx), 10)
-	idxPrefix = append(idxPrefix, '\t')
-
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			line = bytes.TrimRight(line, "\r\n")
-			code, ok := l.validCodeBytes(line)
-			if ok {
-				p := l.partitionIndex(code)
-				writers[p].Write(idxPrefix)
-				writers[p].Write(code)
-				writers[p].WriteByte('\n')
-			}
-			if err := rl.wait(ctx); err != nil {
-				return err
-			}
-		}
-
-		if err == io.EOF {
-			return nil
-		}
+func (l *Loader) fanOutFile(ctx context.Context, fileIdx int, path, tmpDir string) error {
+	handles := make([]*os.File, numPartitions)
+	writers := make([]*bufio.Writer, numPartitions)
+	for p := range handles {
+		f, err := os.Create(partPath(tmpDir, fileIdx, p))
 		if err != nil {
+			return fmt.Errorf("create partition %d: %w", p, err)
+		}
+		handles[p] = f
+		writers[p] = bufio.NewWriterSize(f, writeBufSz)
+	}
+	defer func() {
+		for _, h := range handles {
+			if h != nil {
+				_ = h.Close()
+			}
+		}
+	}()
+
+	ch := make(chan uint64, 1<<16)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- token.StreamTokens(path, ch)
+		close(ch)
+	}()
+
+	var raw [8]byte
+	for enc := range ch {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p := partitionOf(enc)
+		binary.LittleEndian.PutUint64(raw[:], enc)
+		if _, err := writers[p].Write(raw[:]); err != nil {
 			return err
 		}
 	}
-}
-
-func (l *Loader) openLocal(idx int) (io.ReadCloser, error) {
-	path := l.cfg.LocalFiles[idx]
-	log.Printf("coupon-loader: opening local file %q", path)
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+	if err := <-errCh; err != nil {
+		return err
 	}
 
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("gzip reader: %w", err)
+	for p, w := range writers {
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		if err := handles[p].Close(); err != nil {
+			return err
+		}
+		handles[p] = nil
 	}
-
-	return &gzipReadCloser{gz: gz, f: f}, nil
+	return nil
 }
 
-func (l *Loader) validCodeBytes(line []byte) ([]byte, bool) {
-	code := bytes.TrimSpace(line)
-	if len(code) < l.cfg.MinLength || len(code) > l.cfg.MaxLength {
-		return nil, false
-	}
-	return bytes.ToUpper(code), true
-}
+// ─── Phase 2: intersect ───────────────────────────────────────────────────────
 
-func (l *Loader) partitionIndex(code []byte) int {
-	return int(xxhash.Sum64(code) % partitionCount)
-}
-
-func (l *Loader) processPartitions(ctx context.Context, tmpDir string) error {
-	tmpKey := l.cfg.RedisKey + ":loading"
-	if err := l.rdb.Del(ctx, tmpKey).Err(); err != nil {
-		return fmt.Errorf("delete temp redis key: %w", err)
-	}
-
+func (l *Loader) intersect(ctx context.Context, tmpDir string, nFiles int) ([]uint64, error) {
 	workers := l.cfg.Workers
 	if workers <= 0 {
 		workers = runtime.NumCPU()
 	}
 
-	errCh := make(chan error, workers)
-	fileCh := make(chan string, partitionCount)
-	var wg sync.WaitGroup
+	partCh := make(chan int, numPartitions)
+	for p := 0; p < numPartitions; p++ {
+		partCh <- p
+	}
+	close(partCh)
 
-	for i := 0; i < workers; i++ {
+	type batch struct{ tokens []uint64 }
+	resultCh := make(chan batch, workers*2)
+
+	var (
+		wg      sync.WaitGroup
+		errOnce sync.Once
+		intErr  error
+	)
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for path := range fileCh {
+			for p := range partCh {
 				if ctx.Err() != nil {
 					return
 				}
-				if err := l.processPartition(ctx, tmpKey, path); err != nil {
-					select {
-					case errCh <- err:
-					default:
-					}
+				valid, err := l.intersectPartition(p, tmpDir, nFiles)
+				if err != nil {
+					errOnce.Do(func() { intErr = fmt.Errorf("partition %d: %w", p, err) })
 					return
+				}
+				if len(valid) > 0 {
+					resultCh <- batch{valid}
 				}
 			}
 		}()
 	}
+	go func() {
+		wg.Wait()
+		close(resultCh)
+	}()
 
-	for i := 0; i < partitionCount; i++ {
-		fileCh <- filepath.Join(tmpDir, fmt.Sprintf("part_%03d.dat", i))
+	var all []uint64
+	for b := range resultCh {
+		all = append(all, b.tokens...)
 	}
-	close(fileCh)
-	wg.Wait()
-	close(errCh)
-
-	if err := <-errCh; err != nil {
-		return err
-	}
-
-	if err := l.rdb.Rename(ctx, tmpKey, l.cfg.RedisKey).Err(); err != nil {
-		return fmt.Errorf("rename %q → %q: %w", tmpKey, l.cfg.RedisKey, err)
-	}
-
-	if err := l.rdb.Publish(ctx, l.cfg.RedisKey+":reload", "").Err(); err != nil {
-		log.Printf("coupon-loader: failed to publish reload signal: %v", err)
-	}
-
-	log.Printf("coupon-loader: done; wrote valid codes to Redis key %q", l.cfg.RedisKey)
-	return nil
+	return all, intErr
 }
 
-func (l *Loader) processPartition(ctx context.Context, tmpKey, partFile string) error {
-	file, err := os.Open(partFile)
-	if err != nil {
-		return err
+func (l *Loader) intersectPartition(p int, tmpDir string, nFiles int) ([]uint64, error) {
+	sets := make([][]uint64, nFiles)
+	for fi := 0; fi < nFiles; fi++ {
+		s, err := readPartBin(partPath(tmpDir, fi, p))
+		if err != nil {
+			return nil, err
+		}
+		sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+		sets[fi] = dedupSorted(s)
 	}
-	defer file.Close()
+	return mergeAtLeastN(sets, l.cfg.MinFiles), nil
+}
 
-	reader := bufio.NewReaderSize(file, partitionBufSize)
-
-	// Bit i is set when the code appeared in source file i; OR-ing is idempotent
-	// so duplicates within a file are collapsed automatically.
-	fileMask := make(map[string]uint64, 128_000)
+// mergeAtLeastN returns tokens present in ≥ minFiles of the sorted,
+// deduplicated input sets. O(sum of all set lengths).
+func mergeAtLeastN(sets [][]uint64, minFiles int) []uint64 {
+	indices := make([]int, len(sets))
+	var result []uint64
 
 	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			line = bytes.TrimRight(line, "\r\n")
-			if tab := bytes.IndexByte(line, '\t'); tab > 0 {
-				fileIdx := parseSmallInt(line[:tab])
-				if code := string(line[tab+1:]); code != "" && fileIdx < 64 {
-					fileMask[code] |= 1 << uint(fileIdx)
+		min := ^uint64(0)
+		active := 0
+		for i, s := range sets {
+			if indices[i] < len(s) {
+				active++
+				if s[indices[i]] < min {
+					min = s[indices[i]]
 				}
 			}
 		}
-
-		if err == io.EOF {
+		if active == 0 {
 			break
 		}
-		if err != nil {
-			return err
-		}
-	}
-
-	pipe := l.rdb.Pipeline()
-	count := 0
-
-	for code, mask := range fileMask {
-		if bits.OnesCount64(mask) < l.cfg.MinFiles {
-			continue
-		}
-		pipe.HSet(ctx, tmpKey, code, l.cfg.DefaultDiscount)
-		count++
-
-		if count >= redisBatchSize {
-			if _, err := pipe.Exec(ctx); err != nil {
-				return err
+		count := 0
+		for i, s := range sets {
+			if indices[i] < len(s) && s[indices[i]] == min {
+				count++
+				indices[i]++
 			}
-			pipe = l.rdb.Pipeline()
-			count = 0
+		}
+		if count >= minFiles {
+			result = append(result, min)
 		}
 	}
+	return result
+}
 
-	if count > 0 {
-		if _, err := pipe.Exec(ctx); err != nil {
-			return err
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+func readPartBin(path string) ([]uint64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	n := int(fi.Size() / 8)
+	if n == 0 {
+		return nil, nil
+	}
+	result := make([]uint64, n)
+	rd := bufio.NewReaderSize(f, 1<<20)
+	var buf [8]byte
+	for i := range result {
+		if _, err := io.ReadFull(rd, buf[:]); err != nil {
+			return nil, fmt.Errorf("read %s[%d]: %w", path, i, err)
+		}
+		result[i] = binary.LittleEndian.Uint64(buf[:])
+	}
+	return result, nil
+}
+
+// partitionOf routes an encoded token to a partition index [0, numPartitions).
+func partitionOf(enc uint64) int {
+	h := enc ^ (enc >> 33)
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return int(h & (numPartitions - 1))
+}
+
+func partPath(tmpDir string, fileIdx, partition int) string {
+	return filepath.Join(tmpDir, fmt.Sprintf("part_%d_%03d.bin", fileIdx, partition))
+}
+
+func dedupSorted(s []uint64) []uint64 {
+	if len(s) == 0 {
+		return s
+	}
+	n := 1
+	for i := 1; i < len(s); i++ {
+		if s[i] != s[i-1] {
+			s[n] = s[i]
+			n++
 		}
 	}
-
-	return nil
+	return s[:n]
 }
 
-// parseSmallInt converts a small decimal byte slice (e.g. "2") to int without
-// allocating a string. File indices are always in [0, 63] so overflow is not a concern.
-func parseSmallInt(b []byte) int {
-	n := 0
-	for _, c := range b {
-		if c < '0' || c > '9' {
-			return -1
-		}
-		n = n*10 + int(c-'0')
-	}
-	return n
-}
-
-type rateLimiter struct {
-	linesPerSec int
-	batchSize   int
-	start       time.Time
-	count       int
-}
-
-func newRateLimiter(linesPerSec int) *rateLimiter {
-	if linesPerSec <= 0 {
-		return nil
-	}
-	batch := linesPerSec / 10
-	if batch < 1 {
-		batch = 1
-	}
-	return &rateLimiter{
-		linesPerSec: linesPerSec,
-		batchSize:   batch,
-		start:       time.Now(),
-	}
-}
-
-func (r *rateLimiter) wait(ctx context.Context) error {
-	if r == nil {
-		return nil
-	}
-	r.count++
-	if r.count%r.batchSize != 0 {
-		return nil
-	}
-	expected := time.Duration(float64(time.Second) * float64(r.count) / float64(r.linesPerSec))
-	if sleep := expected - time.Since(r.start); sleep > 0 {
-		select {
-		case <-time.After(sleep):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
-}
-
-type gzipReadCloser struct {
-	gz *gzip.Reader
-	f  io.Closer
-}
-
-func (g *gzipReadCloser) Read(p []byte) (int, error) { return g.gz.Read(p) }
-func (g *gzipReadCloser) Close() error {
-	gzErr := g.gz.Close()
-	fErr := g.f.Close()
-	if gzErr != nil {
-		return gzErr
-	}
-	return fErr
-}

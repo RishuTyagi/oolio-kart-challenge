@@ -60,7 +60,7 @@ services:
       REDIS_ADDR: redis:6379
     volumes:
       - ./config.yaml:/app/config.yaml:ro
-      - ./data:/app/data:ro
+      - ./data:/app/data
     depends_on:
       redis:
         condition: service_healthy
@@ -84,6 +84,7 @@ services:
       API_KEYS:       ${API_KEYS}
     volumes:
       - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data:ro
     depends_on:
       migrate:
         condition: service_completed_successfully

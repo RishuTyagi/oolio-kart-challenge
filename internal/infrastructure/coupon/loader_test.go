@@ -1,168 +1,19 @@
 package coupon
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
-	"fmt"
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
-	"time"
 
 	"github.com/oolio/food-order/internal/infrastructure/config"
+	"github.com/oolio/food-order/internal/token"
 )
 
-// ─── validCodeBytes ──────────────────────────────────────────────────────────
-
-func TestValidCodeBytes(t *testing.T) {
-	l := &Loader{cfg: config.CouponConfig{MinLength: 8, MaxLength: 10}}
-
-	tests := []struct {
-		name    string
-		input   []byte
-		wantOK  bool
-		wantOut string // expected upper-cased output when ok
-	}{
-		{"exact min length", []byte("ABCDEFGH"), true, "ABCDEFGH"},
-		{"exact max length", []byte("ABCDEFGHIJ"), true, "ABCDEFGHIJ"},
-		{"lowercase normalised", []byte("happyhrs"), true, "HAPPYHRS"},
-		{"mixed case", []byte("HappyHrs"), true, "HAPPYHRS"},
-		{"leading/trailing space trimmed", []byte("  HAPPYHRS  "), true, "HAPPYHRS"},
-		{"too short (7)", []byte("ABCDEFG"), false, ""},
-		{"too long (11)", []byte("ABCDEFGHIJK"), false, ""},
-		{"empty", []byte(""), false, ""},
-		{"whitespace only", []byte("   "), false, ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := l.validCodeBytes(tt.input)
-			if ok != tt.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
-			}
-			if ok && string(got) != tt.wantOut {
-				t.Fatalf("output = %q, want %q", got, tt.wantOut)
-			}
-		})
-	}
-}
-
-// ─── partitionIndex ──────────────────────────────────────────────────────────
-
-func TestPartitionIndex(t *testing.T) {
-	l := &Loader{}
-
-	// Same input must always produce the same partition.
-	code := []byte("HAPPYHRS")
-	p1 := l.partitionIndex(code)
-	p2 := l.partitionIndex(code)
-	if p1 != p2 {
-		t.Fatalf("partition not deterministic: %d != %d", p1, p2)
-	}
-
-	// Result must be in [0, partitionCount).
-	if p1 < 0 || p1 >= partitionCount {
-		t.Fatalf("partition %d out of range [0, %d)", p1, partitionCount)
-	}
-
-	// Different codes should (with very high probability) land in different partitions.
-	distinct := make(map[int]struct{})
-	codes := []string{
-		"HAPPYHRS", "FIFTYOFF", "WEEKEND1", "SAVE2024", "DISCOUNT", "PROMO100",
-		"FLASH999", "DEAL2025", "OFFER123", "COUPON01",
-	}
-	for _, c := range codes {
-		distinct[l.partitionIndex([]byte(c))] = struct{}{}
-	}
-	if len(distinct) < 2 {
-		t.Fatalf("all %d codes hashed to the same partition — hash function looks broken", len(codes))
-	}
-}
-
-// ─── parseSmallInt ────────────────────────────────────────────────────────────
-
-func TestParseSmallInt(t *testing.T) {
-	tests := []struct {
-		input []byte
-		want  int
-	}{
-		{[]byte("0"), 0},
-		{[]byte("1"), 1},
-		{[]byte("63"), 63},
-		{[]byte("127"), 127},
-		// Non-digit characters return -1.
-		{[]byte("a"), -1},
-		{[]byte("1a"), -1},
-		// Empty slice: loop never runs, returns 0.
-		{[]byte(""), 0},
-	}
-
-	for _, tt := range tests {
-		got := parseSmallInt(tt.input)
-		if got != tt.want {
-			t.Errorf("parseSmallInt(%q) = %d, want %d", tt.input, got, tt.want)
-		}
-	}
-}
-
-// ─── rateLimiter ─────────────────────────────────────────────────────────────
-
-func TestRateLimiter_Nil(t *testing.T) {
-	// linesPerSec <= 0 must return a nil limiter.
-	rl := newRateLimiter(0)
-	if rl != nil {
-		t.Fatal("expected nil rateLimiter for linesPerSec=0")
-	}
-	// Calling wait on nil must be safe (guarded inside the method).
-	if err := rl.wait(context.Background()); err != nil {
-		t.Fatalf("unexpected error from nil limiter: %v", err)
-	}
-}
-
-func TestRateLimiter_DoesNotBlockBelowBatch(t *testing.T) {
-	rl := newRateLimiter(100) // batchSize = 10
-	ctx := context.Background()
-
-	// Calls strictly below the batch threshold must return immediately.
-	start := time.Now()
-	for i := 0; i < rl.batchSize-1; i++ {
-		if err := rl.wait(ctx); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	}
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("rate limiter blocked unexpectedly for sub-batch calls: %v", elapsed)
-	}
-}
-
-func TestRateLimiter_ContextCancel(t *testing.T) {
-	// A very low rate will need to sleep; cancelling the context must unblock it.
-	rl := newRateLimiter(1) // 1 line/sec → batchSize = 1, so every call evaluates the window
-	ctx, cancel := context.WithCancel(context.Background())
-
-	// Burn the first "free" window so the next call needs to sleep.
-	_ = rl.wait(ctx)
-	cancel() // cancel before the sleep window
-
-	deadline := time.After(2 * time.Second)
-	for {
-		select {
-		case <-deadline:
-			// If wall time already exceeded the expected window, the limiter
-			// won't sleep at all and we can't observe the cancellation — that's fine.
-			return
-		default:
-		}
-		err := rl.wait(ctx)
-		if err == context.Canceled {
-			return // expected
-		}
-	}
-}
-
-// ─── partitionFiles (end-to-end, no Redis) ───────────────────────────────────
-
+// makeGzFile creates a gzip file containing the given lines.
 func makeGzFile(t *testing.T, dir, name string, lines []string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -179,91 +30,125 @@ func makeGzFile(t *testing.T, dir, name string, lines []string) string {
 	return path
 }
 
-func TestPartitionFiles_WritesValidCodes(t *testing.T) {
+// readBinTokens reads all uint64 values from a binary partition file.
+func readBinTokens(t *testing.T, path string) map[uint64]bool {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	m := make(map[uint64]bool)
+	for i := 0; i+8 <= len(data); i += 8 {
+		m[binary.LittleEndian.Uint64(data[i:])] = true
+	}
+	return m
+}
+
+// ─── partitionOf ─────────────────────────────────────────────────────────────
+
+func TestPartitionOf_Deterministic(t *testing.T) {
+	enc := uint64(0xdeadbeefcafe1234)
+	if p1, p2 := partitionOf(enc), partitionOf(enc); p1 != p2 {
+		t.Fatalf("partitionOf not deterministic: %d != %d", p1, p2)
+	}
+}
+
+func TestPartitionOf_Range(t *testing.T) {
+	for i := uint64(0); i < 10000; i++ {
+		p := partitionOf(i * 0x9e3779b97f4a7c15)
+		if p < 0 || p >= numPartitions {
+			t.Fatalf("partitionOf(%d) = %d, out of range [0, %d)", i, p, numPartitions)
+		}
+	}
+}
+
+func TestPartitionOf_Distribution(t *testing.T) {
+	distinct := make(map[int]bool)
+	for i := uint64(0); i < 1000; i++ {
+		distinct[partitionOf(i*0x9e3779b97f4a7c15)] = true
+	}
+	if len(distinct) < 200 {
+		t.Fatalf("poor distribution: only %d distinct partitions from 1000 inputs", len(distinct))
+	}
+}
+
+// ─── fanOut ───────────────────────────────────────────────────────────────────
+
+func TestFanOut_WritesPartitionFiles(t *testing.T) {
 	dir := t.TempDir()
-
-	// File 0: mix of valid, too-short, too-long lines.
 	f0 := makeGzFile(t, dir, "f0.gz", []string{
-		"HAPPYHRS",    // valid (8 chars)
-		"FIFTYOFF",    // valid (8 chars)
-		"SHORT",       // too short (5)
-		"TOOLONGCODE", // too long (11)
-		"ABCDEFGHIJ",  // valid (10 chars)
+		"HAPPYHRS",    // valid 8-char
+		"SHORT",       // too short — must be excluded
+		"TOOLONGCODE", // too long — must be excluded
 	})
-	// File 1: overlapping + unique codes.
 	f1 := makeGzFile(t, dir, "f1.gz", []string{
-		"HAPPYHRS", // duplicate across files — must appear from both file indices
-		"ONLYONE1", // only in file 1 (8 chars, valid)
+		"HAPPYHRS", // same code as f0
+		"FIFTYOFF",
 	})
 
-	cfg := config.CouponConfig{
-		LocalFiles: []string{f0, f1},
-		MinLength:  8,
-		MaxLength:  10,
-	}
-	l := &Loader{cfg: cfg}
-
+	l := &Loader{cfg: config.CouponConfig{LocalFiles: []string{f0, f1}}}
 	tmpDir := t.TempDir()
-	if err := l.partitionFiles(context.Background(), tmpDir); err != nil {
-		t.Fatalf("partitionFiles: %v", err)
+	if err := l.fanOut(context.Background(), tmpDir); err != nil {
+		t.Fatalf("fanOut: %v", err)
 	}
 
-	// Collect all entries from every partition file.
-	type entry struct {
-		fileIdx int
-		code    string
-	}
-	var entries []entry
+	// Find the partition for HAPPYHRS and verify it appears in both file-0 and file-1 bins.
+	enc, _ := token.Encode("HAPPYHRS")
+	p := partitionOf(enc)
 
-	for i := 0; i < partitionCount; i++ {
-		path := filepath.Join(tmpDir, fmt.Sprintf("part_%03d.dat", i))
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read partition %d: %v", i, err)
-		}
-		for _, line := range bytes.Split(data, []byte("\n")) {
-			if len(line) == 0 {
-				continue
-			}
-			tab := bytes.IndexByte(line, '\t')
-			if tab < 0 {
-				continue
-			}
-			fi := parseSmallInt(line[:tab])
-			code := string(line[tab+1:])
-			entries = append(entries, entry{fi, code})
-		}
+	f0Tokens := readBinTokens(t, partPath(tmpDir, 0, p))
+	f1Tokens := readBinTokens(t, partPath(tmpDir, 1, p))
+
+	if !f0Tokens[enc] {
+		t.Errorf("HAPPYHRS not found in file-0 partition %d", p)
+	}
+	if !f1Tokens[enc] {
+		t.Errorf("HAPPYHRS not found in file-1 partition %d", p)
 	}
 
-	// Build a map: code → set of file indices.
-	seen := make(map[string]map[int]bool)
-	for _, e := range entries {
-		if seen[e.code] == nil {
-			seen[e.code] = make(map[int]bool)
-		}
-		seen[e.code][e.fileIdx] = true
+	// SHORT must not appear in any partition (token.Encode rejects it).
+	_, shortOK := token.Encode("SHORT")
+	if shortOK {
+		t.Fatal("SHORT should not encode (too short)")
+	}
+}
+
+// ─── mergeAtLeastN ────────────────────────────────────────────────────────────
+
+func TestMergeAtLeastN_Basic(t *testing.T) {
+	a, _ := token.Encode("HAPPYHRS") // in 2/3 files → valid
+	b, _ := token.Encode("ONLYONE1") // in 1/3 files → invalid
+	c, _ := token.Encode("FIFTYOFF") // in 3/3 files → valid
+
+	sets := [][]uint64{
+		{a, c},
+		{a, b, c},
+		{c},
+	}
+	for i := range sets {
+		sort.Slice(sets[i], func(x, y int) bool { return sets[i][x] < sets[i][y] })
 	}
 
-	// HAPPYHRS must appear from both file 0 and file 1.
-	if len(seen["HAPPYHRS"]) != 2 {
-		t.Errorf("HAPPYHRS: expected in 2 files, got %v", seen["HAPPYHRS"])
+	result := mergeAtLeastN(sets, 2)
+	found := make(map[uint64]bool, len(result))
+	for _, v := range result {
+		found[v] = true
 	}
-	// FIFTYOFF must appear from file 0 only.
-	if len(seen["FIFTYOFF"]) != 1 || !seen["FIFTYOFF"][0] {
-		t.Errorf("FIFTYOFF: expected only in file 0, got %v", seen["FIFTYOFF"])
+
+	if !found[a] {
+		t.Error("HAPPYHRS (2 files) should be valid")
 	}
-	// SHORT and TOOLONGCODE must be absent.
-	for _, bad := range []string{"SHORT", "TOOLONGCODE"} {
-		if _, ok := seen[bad]; ok {
-			t.Errorf("%q should have been rejected but appeared in partitions", bad)
-		}
+	if found[b] {
+		t.Error("ONLYONE1 (1 file) should be invalid")
 	}
-	// ABCDEFGHIJ (10 chars) must appear from file 0.
-	if !seen["ABCDEFGHIJ"][0] {
-		t.Errorf("ABCDEFGHIJ (valid 10-char code) missing from file-0 partitions")
+	if !found[c] {
+		t.Error("FIFTYOFF (3 files) should be valid")
 	}
-	// ONLYONE1 must appear from file 1 only.
-	if !seen["ONLYONE1"][1] || len(seen["ONLYONE1"]) != 1 {
-		t.Errorf("ONLYONE1: expected only in file 1, got %v", seen["ONLYONE1"])
+}
+
+func TestMergeAtLeastN_EmptySets(t *testing.T) {
+	result := mergeAtLeastN([][]uint64{{}, {}, {}}, 2)
+	if len(result) != 0 {
+		t.Errorf("expected empty result, got %d elements", len(result))
 	}
 }

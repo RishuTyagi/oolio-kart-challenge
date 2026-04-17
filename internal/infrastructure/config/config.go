@@ -53,13 +53,12 @@ type AuthConfig struct {
 
 type CouponConfig struct {
 	LocalFiles      []string `yaml:"local_files"`
+	StorePath       string   `yaml:"store_path"`
 	MinLength       int      `yaml:"min_length"`
 	MaxLength       int      `yaml:"max_length"`
 	MinFiles        int      `yaml:"min_files"`
-	RedisKey        string   `yaml:"redis_key"`
 	Workers         int      `yaml:"workers"`
-	MaxLinesPerSec  int      `yaml:"max_lines_per_sec"`  // 0 = unlimited; throttle CPU for background jobs
-	DefaultDiscount float64  `yaml:"default_discount"`   // percentage discount applied to all valid coupons (e.g. 10 = 10%)
+	DefaultDiscount float64  `yaml:"default_discount"` // percentage applied to all valid coupons
 }
 
 // Load reads config.yaml from the given path and applies environment variable
@@ -143,8 +142,8 @@ func setDefaults(cfg *Config) {
 	if cfg.Coupon.MinFiles == 0 {
 		cfg.Coupon.MinFiles = 2
 	}
-	if cfg.Coupon.RedisKey == "" {
-		cfg.Coupon.RedisKey = "valid_coupons"
+	if cfg.Coupon.StorePath == "" {
+		cfg.Coupon.StorePath = "data/coupons.db"
 	}
 	if cfg.Coupon.DefaultDiscount == 0 {
 		cfg.Coupon.DefaultDiscount = 10
