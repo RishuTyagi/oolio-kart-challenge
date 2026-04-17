@@ -13,7 +13,6 @@ import (
 type Config struct {
 	Server   ServerConfig   `yaml:"server"`
 	Database DatabaseConfig `yaml:"database"`
-	Redis    RedisConfig    `yaml:"redis"`
 	Auth     AuthConfig     `yaml:"auth"`
 	Coupon   CouponConfig   `yaml:"coupon"`
 }
@@ -39,12 +38,6 @@ func (d DatabaseConfig) DSN() string {
 		"host=%s port=%d dbname=%s user=%s password=%s sslmode=disable pool_max_conns=%d pool_min_conns=%d",
 		d.Host, d.Port, d.Name, d.User, d.Password, d.MaxConns, d.MinConns,
 	)
-}
-
-type RedisConfig struct {
-	Addr     string `yaml:"addr"`
-	Password string `yaml:"password"`
-	DB       int    `yaml:"db"`
 }
 
 type AuthConfig struct {
@@ -82,7 +75,7 @@ func Load(path string) (*Config, error) {
 }
 
 // applyEnv overrides config values from environment variables.
-// Convention: DB_HOST, DB_PASSWORD, REDIS_ADDR, API_KEYS (comma-separated), etc.
+// Convention: DB_HOST, DB_PASSWORD, API_KEYS (comma-separated), etc.
 func applyEnv(cfg *Config) {
 	if v := os.Getenv("SERVER_PORT"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil {
@@ -105,12 +98,6 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("DB_PASSWORD"); v != "" {
 		cfg.Database.Password = v
-	}
-	if v := os.Getenv("REDIS_ADDR"); v != "" {
-		cfg.Redis.Addr = v
-	}
-	if v := os.Getenv("REDIS_PASSWORD"); v != "" {
-		cfg.Redis.Password = v
 	}
 	if v := os.Getenv("API_KEYS"); v != "" {
 		cfg.Auth.APIKeys = strings.Split(v, ",")

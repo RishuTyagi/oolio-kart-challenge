@@ -100,12 +100,26 @@ components:
         id:
           type: string
           examples: ["0000-0000-0000-0000"]
+        couponCode:
+          type: string
+          description: Coupon code applied to the order, if any
+          examples: ["HAPPYHRS"]
+        subtotal:
+          type: number
+          description: Order total before discount
+          examples: [100.0]
+        discount:
+          type: number
+          description: Discount amount applied
+          examples: [10.0]
         total:
           type: number
+          description: Final amount after discount
           examples: [90.0]
-        discounts:
-          type: number
-          examples: [10.0]
+        createdAt:
+          type: string
+          format: date-time
+          examples: ["2024-01-15T10:30:00Z"]
         items:
           type: array
           items:

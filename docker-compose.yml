@@ -19,17 +19,6 @@ services:
       timeout: 5s
       retries: 10
 
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   migrate:
     build:
       context: .
@@ -56,14 +45,9 @@ services:
       dockerfile: Dockerfile.coupon-loader
     image: food-order-coupon-loader:local
     command: ["-config", "/app/config.yaml"]
-    environment:
-      REDIS_ADDR: redis:6379
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./data:/app/data
-    depends_on:
-      redis:
-        condition: service_healthy
     restart: "no"
 
   api:
@@ -79,8 +63,6 @@ services:
       DB_NAME:        foodorder
       DB_USER:        postgres
       DB_PASSWORD:    ${DB_PASSWORD}
-      REDIS_ADDR:     redis:6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       API_KEYS:       ${API_KEYS}
     volumes:
       - ./config.yaml:/app/config.yaml:ro

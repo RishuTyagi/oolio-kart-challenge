@@ -11,10 +11,6 @@ database:
   max_conns: 20
   min_conns: 2
 
-redis:
-  addr: localhost:6379
-  db: 0
-
 coupon:
   local_files:
     - data/couponbase1.gz

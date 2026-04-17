@@ -129,8 +129,6 @@ func TestApplyEnv_OverridesValues(t *testing.T) {
 	setenv(t, "DB_NAME", "testdb")
 	setenv(t, "DB_USER", "testuser")
 	setenv(t, "DB_PASSWORD", "hunter2")
-	setenv(t, "REDIS_ADDR", "redis:6380")
-	setenv(t, "REDIS_PASSWORD", "redispass")
 	setenv(t, "API_KEYS", "key1,key2,key3")
 
 	cfg := &Config{}
@@ -153,12 +151,6 @@ func TestApplyEnv_OverridesValues(t *testing.T) {
 	}
 	if cfg.Database.Password != "hunter2" {
 		t.Errorf("Database.Password = %q, want hunter2", cfg.Database.Password)
-	}
-	if cfg.Redis.Addr != "redis:6380" {
-		t.Errorf("Redis.Addr = %q, want redis:6380", cfg.Redis.Addr)
-	}
-	if cfg.Redis.Password != "redispass" {
-		t.Errorf("Redis.Password = %q, want redispass", cfg.Redis.Password)
 	}
 	if len(cfg.Auth.APIKeys) != 3 || cfg.Auth.APIKeys[0] != "key1" || cfg.Auth.APIKeys[2] != "key3" {
 		t.Errorf("Auth.APIKeys = %v, want [key1 key2 key3]", cfg.Auth.APIKeys)
@@ -186,7 +178,7 @@ func TestApplyEnv_InvalidPortIgnored(t *testing.T) {
 func TestApplyEnv_EmptyEnvVarsNoOp(t *testing.T) {
 	for _, key := range []string{
 		"SERVER_PORT", "DB_HOST", "DB_PORT", "DB_NAME",
-		"DB_USER", "DB_PASSWORD", "REDIS_ADDR", "REDIS_PASSWORD", "API_KEYS",
+		"DB_USER", "DB_PASSWORD", "API_KEYS",
 	} {
 		os.Unsetenv(key)
 	}
@@ -194,7 +186,6 @@ func TestApplyEnv_EmptyEnvVarsNoOp(t *testing.T) {
 	cfg := &Config{
 		Server:   ServerConfig{Port: 1234},
 		Database: DatabaseConfig{Host: "original-host"},
-		Redis:    RedisConfig{Addr: "original:6379"},
 	}
 	applyEnv(cfg)
 
@@ -226,8 +217,6 @@ database:
   port: 5432
   name: foodorder
   user: postgres
-redis:
-  addr: localhost:6379
 coupon:
   min_length: 8
   max_length: 10

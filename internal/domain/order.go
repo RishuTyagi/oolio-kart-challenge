@@ -6,8 +6,8 @@ import (
 )
 
 type OrderItem struct {
-	ProductID string
-	Quantity  int
+	ProductID string `json:"productId"`
+	Quantity  int    `json:"quantity"`
 }
 
 type Order struct {
